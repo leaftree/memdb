@@ -150,7 +150,7 @@ deleted, err := db.Delete("mem_users", map[string]interface{}{"id": int64(1)})
 
 ### 条件构造
 
-`Eq`、`Ne`、`Gt`、`Ge`、`Lt`、`Le`、`In`、`Between` 构造 `Condition`，`Between` 为闭区间 `[from, to]`。
+`Eq`、`Ne`、`Gt`、`Ge`、`Lt`、`Le`、`In`、`Nin`、`Between` 构造 `Condition`，`Between` 为闭区间 `[from, to]`。
 
 ```go
 memdb.Eq("name", "alice")
@@ -160,6 +160,7 @@ memdb.Ge("age", int64(20))
 memdb.Lt("age", int64(40))
 memdb.Le("age", int64(40))
 memdb.In("id", int64(1), int64(3))
+memdb.Nin("id", int64(2))
 memdb.Between("age", int64(20), int64(30))
 ```
 
@@ -208,7 +209,7 @@ if _, err := db.Query("nope", memdb.Spec{}); errors.Is(err, memdb.ErrTableNotFou
 - 纯内存实现，进程退出后数据丢失，不做持久化。
 - 不支持 SQL、事务、连接池与外键约束。
 - `autoIncrement` 只作为元信息记录，内存层不参与自增分配。
-- 排序在内存中完成，代价与结果集大小成正比。
+- 排序在内存中完成；使用 `Limit`/`Offset` 时通过 top-K 堆只保留分页所需的行，不必对全量结果排序。
 
 ## 测试
 

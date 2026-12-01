@@ -309,7 +309,25 @@ func toBool(v interface{}) (bool, error) {
 		return n, nil
 	case int:
 		return n != 0, nil
+	case int8:
+		return n != 0, nil
+	case int16:
+		return n != 0, nil
+	case int32:
+		return n != 0, nil
 	case int64:
+		return n != 0, nil
+	case uint:
+		return n != 0, nil
+	case uint8:
+		return n != 0, nil
+	case uint16:
+		return n != 0, nil
+	case uint32:
+		return n != 0, nil
+	case uint64:
+		return n != 0, nil
+	case float32:
 		return n != 0, nil
 	case float64:
 		return n != 0, nil
@@ -353,6 +371,22 @@ func toTime(v interface{}) (time.Time, error) {
 	case int64:
 		return time.Unix(n, 0), nil
 	case int:
+		return time.Unix(int64(n), 0), nil
+	case int8:
+		return time.Unix(int64(n), 0), nil
+	case int16:
+		return time.Unix(int64(n), 0), nil
+	case int32:
+		return time.Unix(int64(n), 0), nil
+	case uint:
+		return time.Unix(int64(n), 0), nil
+	case uint8:
+		return time.Unix(int64(n), 0), nil
+	case uint16:
+		return time.Unix(int64(n), 0), nil
+	case uint32:
+		return time.Unix(int64(n), 0), nil
+	case uint64:
 		return time.Unix(int64(n), 0), nil
 	case string:
 		for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05", "2006-01-02"} {

@@ -19,8 +19,26 @@ import (
 
 // Row 表中的一行数据，自带读写锁
 type Row struct {
-	mu   sync.RWMutex
-	data map[string]interface{}
+	mu     sync.RWMutex
+	data   map[string]interface{}
+	values []interface{} // 按 schema.Columns 下标排列，条件匹配与排序直接按列下标取值
+	pkKey  string        // 主键键，prepare 时计算一次；主键不可更新，故不可变
+}
+
+// set 同时更新 map 与按下标的快照，调用方需持有写锁。
+func (r *Row) set(schema *Schema, col string, val interface{}) {
+	r.data[col] = val
+	if i, ok := schema.positions[col]; ok && i < len(r.values) {
+		r.values[i] = val
+	}
+}
+
+// valueAt 按下标读取列值，未知列返回 nil；调用方需持有读锁。
+func (r *Row) valueAt(i int) interface{} {
+	if i < 0 || i >= len(r.values) {
+		return nil
+	}
+	return r.values[i]
 }
 
 // Data 返回行的浅拷贝
@@ -32,12 +50,13 @@ func (r *Row) Data() map[string]interface{} {
 
 // Table 内存表，包含主键索引与唯一键索引
 type Table struct {
-	name   string
-	schema *Schema
-	mu     sync.RWMutex               // 保护表结构
-	rows   []*Row                     // 全部行，按写入顺序
-	pk     map[string]*Row            // 主键 -> 行
-	unique map[string]map[string]*Row // 唯一键签名 -> 键 -> 行
+	name      string
+	schema    *Schema
+	mu        sync.RWMutex               // 保护表结构
+	rows      []*Row                     // 全部行，按写入顺序
+	pk        map[string]*Row            // 主键 -> 行
+	unique    map[string]map[string]*Row // 唯一键签名 -> 键 -> 行
+	indexKeys [][]string                 // 主键 + 唯一键，索引查找直接遍历
 }
 
 // Name 返回表名
@@ -139,12 +158,16 @@ func (db *DB) Tables() []string {
 }
 
 func newTable(schema *Schema) *Table {
+	indexKeys := make([][]string, 0, 1+len(schema.UniqueKeys()))
+	indexKeys = append(indexKeys, schema.PrimaryKey())
+	indexKeys = append(indexKeys, schema.UniqueKeys()...)
 	return &Table{
-		name:   schema.Name,
-		schema: schema,
-		rows:   make([]*Row, 0),
-		pk:     make(map[string]*Row),
-		unique: make(map[string]map[string]*Row),
+		name:      schema.Name,
+		schema:    schema,
+		rows:      make([]*Row, 0),
+		pk:        make(map[string]*Row),
+		unique:    make(map[string]map[string]*Row),
+		indexKeys: indexKeys,
 	}
 }
 
@@ -200,7 +223,7 @@ func (db *DB) UpdateWhere(tableName string, conds []Condition, updates map[strin
 		return 0, err
 	}
 
-	parsed, err := parseConditions(table.schema, conds)
+	parsed, err := compileConditions(table.schema, conds)
 	if err != nil {
 		return 0, err
 	}
@@ -216,16 +239,15 @@ func (db *DB) UpdateWhere(tableName string, conds []Condition, updates map[strin
 	sort.SliceStable(matched, func(i, j int) bool { return matched[i].pkKey < matched[j].pkKey })
 
 	var affected int64
-	for _, item := range matched {
-		row := item.row
+	for _, row := range matched {
 		row.mu.Lock()
 		// 加锁后重新校验，避免并发修改导致误更新
-		if !matchRow(row.data, parsed) {
+		if !matchCompiledRow(row.values, parsed) {
 			row.mu.Unlock()
 			continue
 		}
 		for col, val := range updates {
-			row.data[col] = val
+			row.set(table.schema, col, val)
 		}
 		row.mu.Unlock()
 		affected++
@@ -259,9 +281,7 @@ func (db *DB) UpsertBy(tableName string, keyCols []string, rows ...map[string]in
 		if err != nil {
 			return 0, err
 		}
-		if item.key, err = keyOf(item.row.data, keys); err != nil {
-			return 0, err
-		}
+		item.key = compositeKeyAt(item.row.values, table.schema, keys)
 		items = append(items, item)
 	}
 	sort.SliceStable(items, func(i, j int) bool {
@@ -278,7 +298,7 @@ func (db *DB) UpsertBy(tableName string, keyCols []string, rows ...map[string]in
 		table.mu.RUnlock()
 
 		if ok {
-			mergeRow(existing, item, skipColumns(keys, table.schema))
+			mergeRow(table.schema, existing, item, skipColumns(keys, table.schema))
 			affected++
 			continue
 		}
@@ -287,7 +307,7 @@ func (db *DB) UpsertBy(tableName string, keyCols []string, rows ...map[string]in
 		// 二次检查，避免并发插入同一唯一键
 		if existing, ok = lookup(table, item.key, keys); ok {
 			table.mu.Unlock()
-			mergeRow(existing, item, skipColumns(keys, table.schema))
+			mergeRow(table.schema, existing, item, skipColumns(keys, table.schema))
 			affected++
 			continue
 		}
@@ -318,14 +338,14 @@ func lookup(t *Table, key string, keys []string) (*Row, bool) {
 
 // mergeRow 覆盖非键列，键列与主键保持原值：主键在行创建时确定，
 // 按业务唯一键写入不应改写行标识。
-func mergeRow(dst *Row, src *indexedRow, skip map[string]struct{}) {
+func mergeRow(schema *Schema, dst *Row, src *indexedRow, skip map[string]struct{}) {
 	dst.mu.Lock()
 	defer dst.mu.Unlock()
 	for col, val := range src.row.data {
 		if _, ignored := skip[col]; ignored {
 			continue
 		}
-		dst.data[col] = val
+		dst.set(schema, col, val)
 	}
 }
 
@@ -357,7 +377,7 @@ func (db *DB) DeleteWhere(tableName string, conds []Condition) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	parsed, err := parseConditions(table.schema, conds)
+	parsed, err := compileConditions(table.schema, conds)
 	if err != nil {
 		return 0, err
 	}
@@ -366,9 +386,9 @@ func (db *DB) DeleteWhere(tableName string, conds []Condition) (int64, error) {
 	sort.SliceStable(matched, func(i, j int) bool { return matched[i].pkKey < matched[j].pkKey })
 
 	var deleted int64
-	for _, item := range matched {
+	for _, row := range matched {
 		table.mu.Lock()
-		if row, ok := table.pk[item.pkKey]; ok && table.remove(item.pkKey, row) {
+		if current, ok := table.pk[row.pkKey]; ok && table.remove(row.pkKey, current) {
 			deleted++
 		}
 		table.mu.Unlock()
@@ -393,25 +413,28 @@ func (db *DB) Query(tableName string, spec Spec) ([]map[string]interface{}, erro
 	if err != nil {
 		return nil, err
 	}
-	conds, err := parseConditions(table.schema, spec.Conditions)
+	conds, err := compileConditions(table.schema, spec.Conditions)
 	if err != nil {
 		return nil, err
 	}
 	if err := checkFields(table.schema, spec.Fields); err != nil {
 		return nil, err
 	}
-
-	matched := table.match(conds)
-	rows := make([]map[string]interface{}, 0, len(matched))
-	for _, item := range matched {
-		item.row.mu.RLock()
-		rows = append(rows, project(item.row.data, spec.Fields))
-		item.row.mu.RUnlock()
-	}
-	if err := sortRows(rows, spec.Order); err != nil {
+	order, err := compileOrder(table.schema, spec.Order)
+	if err != nil {
 		return nil, err
 	}
-	return paginate(rows, spec.Offset, spec.Limit), nil
+
+	// 先筛选、排序与分页，最后只为实际返回的行构造投影副本。
+	matched := table.match(conds)
+	matched = selectRows(matched, order, spec.Offset, spec.Limit)
+	rows := make([]map[string]interface{}, 0, len(matched))
+	for _, row := range matched {
+		row.mu.RLock()
+		rows = append(rows, project(row.data, spec.Fields))
+		row.mu.RUnlock()
+	}
+	return rows, nil
 }
 
 // Count 统计满足条件的行数
@@ -420,11 +443,11 @@ func (db *DB) Count(tableName string, conds []Condition) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	parsed, err := parseConditions(table.schema, conds)
+	parsed, err := compileConditions(table.schema, conds)
 	if err != nil {
 		return 0, err
 	}
-	return int64(len(table.match(parsed))), nil
+	return table.count(parsed), nil
 }
 
 // Exists 判断是否存在满足条件的行
@@ -433,11 +456,11 @@ func (db *DB) Exists(tableName string, conds []Condition) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	parsed, err := parseConditions(table.schema, conds)
+	parsed, err := compileConditions(table.schema, conds)
 	if err != nil {
 		return false, err
 	}
-	return len(table.match(parsed)) > 0, nil
+	return table.exists(parsed), nil
 }
 
 // Truncate 清空表数据
@@ -465,28 +488,28 @@ type indexedRow struct {
 
 func (t *Table) prepare(data map[string]interface{}) (*indexedRow, error) {
 	row := make(map[string]interface{}, len(t.schema.Columns))
-	for _, col := range t.schema.Columns {
+	values := make([]interface{}, len(t.schema.Columns))
+	for i, col := range t.schema.Columns {
 		if !col.Writable {
 			continue
 		}
-		if val, ok := data[col.Name]; ok {
-			row[col.Name] = val
-			continue
+		var val interface{}
+		if v, ok := data[col.Name]; ok {
+			val = v
+		} else if col.Default != nil {
+			val = parseDefault(col, col.Default)
+		} else {
+			val = col.Zero()
 		}
-		if col.Default != nil {
-			row[col.Name] = parseDefault(col, col.Default)
-			continue
-		}
-		row[col.Name] = col.Zero()
+		row[col.Name] = val
+		values[i] = val
 	}
 	if err := validateTypes(t.schema, row); err != nil {
 		return nil, err
 	}
-	pk, err := compositeKey(row, t.schema.PrimaryKey())
-	if err != nil {
-		return nil, err
-	}
-	return &indexedRow{row: &Row{data: row}, pkKey: pk}, nil
+	r := &Row{data: row, values: values}
+	r.pkKey = compositeKeyAt(values, t.schema, t.schema.PrimaryKey())
+	return &indexedRow{row: r, pkKey: r.pkKey}, nil
 }
 
 func (t *Table) resolveKey(keyCols []string) ([]string, error) {
@@ -508,10 +531,7 @@ func (t *Table) resolveKey(keyCols []string) ([]string, error) {
 
 func (t *Table) checkUnique(item *indexedRow) error {
 	for _, key := range t.schema.UniqueKeys() {
-		value, err := compositeKey(item.row.data, key)
-		if err != nil {
-			return err
-		}
+		value := compositeKeyAt(item.row.values, t.schema, key)
 		if index, ok := t.unique[uniqueKeySignature(key)]; ok {
 			if row, exists := index[value]; exists && row != item.row {
 				return fmt.Errorf("%w: %s %v", ErrDuplicateKey, t.name, value)
@@ -523,10 +543,7 @@ func (t *Table) checkUnique(item *indexedRow) error {
 
 func (t *Table) append(item *indexedRow) {
 	for _, key := range t.schema.UniqueKeys() {
-		value, err := compositeKey(item.row.data, key)
-		if err != nil {
-			continue
-		}
+		value := compositeKeyAt(item.row.values, t.schema, key)
 		signature := uniqueKeySignature(key)
 		index, ok := t.unique[signature]
 		if !ok {
@@ -552,10 +569,7 @@ func (t *Table) remove(pkKey string, row *Row) bool {
 	delete(t.pk, pkKey)
 	row.mu.RLock()
 	for _, key := range t.schema.UniqueKeys() {
-		value, err := compositeKey(row.data, key)
-		if err != nil {
-			continue
-		}
+		value := compositeKeyAt(row.values, t.schema, key)
 		if index, ok := t.unique[uniqueKeySignature(key)]; ok {
 			if current, exists := index[value]; exists && current == row {
 				delete(index, value)
@@ -566,45 +580,77 @@ func (t *Table) remove(pkKey string, row *Row) bool {
 	return true
 }
 
-func (t *Table) match(conds []Condition) []*indexedRow {
+func (t *Table) match(conds []compiledCond) []*Row {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
-	candidates := make([]*indexedRow, 0, len(t.rows))
-	// 存在等值条件时先走主键或唯一索引缩小扫描范围
-	if index, values, ok := t.indexLookup(conds); ok {
-		for _, value := range values {
-			if row, exists := index[value]; exists {
-				candidates = append(candidates, newIndexedRow(t, row))
-			}
-		}
-	} else {
-		for _, row := range t.rows {
-			candidates = append(candidates, newIndexedRow(t, row))
-		}
-	}
-	if len(conds) == 0 {
+	candidates := make([]*Row, 0, len(t.rows))
+	t.candidateRows(conds, func(row *Row) bool {
+		candidates = append(candidates, row)
+		return true
+	})
+	if len(conds) == 0 || len(candidates) == 0 {
 		return candidates
 	}
 	return filterRows(candidates, conds)
 }
 
-// newIndexedRow 绑定行与其主键，主键用于排序与删除定位
-func newIndexedRow(t *Table, row *Row) *indexedRow {
-	row.mu.RLock()
-	pkKey, _ := compositeKey(row.data, t.schema.PrimaryKey())
-	row.mu.RUnlock()
-	return &indexedRow{row: row, pkKey: pkKey}
+// count 只统计匹配行数，不构造 indexedRow 与行副本。
+func (t *Table) count(conds []compiledCond) int64 {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	var n int64
+	t.candidateRows(conds, func(row *Row) bool {
+		row.mu.RLock()
+		ok := matchCompiledRow(row.values, conds)
+		row.mu.RUnlock()
+		if ok {
+			n++
+		}
+		return true
+	})
+	return n
+}
+
+// exists 命中一行即可提前结束扫描。
+func (t *Table) exists(conds []compiledCond) bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	found := false
+	t.candidateRows(conds, func(row *Row) bool {
+		row.mu.RLock()
+		found = matchCompiledRow(row.values, conds)
+		row.mu.RUnlock()
+		return !found
+	})
+	return found
+}
+
+// candidateRows 遍历可能匹配的行，命中等值索引时只遍历索引项。
+// fn 返回 false 表示提前结束；调用方需持有表读锁。
+func (t *Table) candidateRows(conds []compiledCond, fn func(*Row) bool) {
+	if index, values, ok := t.indexLookup(conds); ok {
+		for _, value := range values {
+			if row, exists := index[value]; exists && !fn(row) {
+				return
+			}
+		}
+		return
+	}
+	for _, row := range t.rows {
+		if !fn(row) {
+			return
+		}
+	}
 }
 
 // indexLookup 尝试用主键或唯一索引做等值定位
-func (t *Table) indexLookup(conds []Condition) (map[string]*Row, []string, bool) {
-	keys := append([][]string{t.schema.PrimaryKey()}, t.schema.UniqueKeys()...)
-	for _, key := range keys {
+func (t *Table) indexLookup(conds []compiledCond) (map[string]*Row, []string, bool) {
+	for i, key := range t.indexKeys {
 		values := make([]string, 0, len(key))
 		matched := true
 		for _, col := range key {
-			value, ok := eqValueOf(conds, col)
+			value, ok := eqValueOfCompiled(conds, col)
 			if !ok {
 				matched = false
 				break
@@ -614,7 +660,7 @@ func (t *Table) indexLookup(conds []Condition) (map[string]*Row, []string, bool)
 		if !matched {
 			continue
 		}
-		if isPrimaryKey(key, t.schema) {
+		if i == 0 {
 			return t.pk, values, true
 		}
 		if index, ok := t.unique[uniqueKeySignature(key)]; ok {
@@ -624,14 +670,24 @@ func (t *Table) indexLookup(conds []Condition) (map[string]*Row, []string, bool)
 	return nil, nil, false
 }
 
-func filterRows(candidates []*indexedRow, conds []Condition) []*indexedRow {
-	out := make([]*indexedRow, 0, len(candidates))
-	for _, item := range candidates {
-		item.row.mu.RLock()
-		ok := matchRow(item.row.data, conds)
-		item.row.mu.RUnlock()
+func eqValueOfCompiled(conds []compiledCond, col string) (string, bool) {
+	for i := range conds {
+		cond := &conds[i]
+		if cond.field == col && cond.op == OpEq {
+			return encodeKeyValue(cond.value.raw), true
+		}
+	}
+	return "", false
+}
+
+func filterRows(candidates []*Row, conds []compiledCond) []*Row {
+	out := make([]*Row, 0, len(candidates))
+	for _, row := range candidates {
+		row.mu.RLock()
+		ok := matchCompiledRow(row.values, conds)
+		row.mu.RUnlock()
 		if ok {
-			out = append(out, item)
+			out = append(out, row)
 		}
 	}
 	return out
@@ -659,19 +715,20 @@ func uniqueKeySignature(key []string) string {
 	return strings.Join(key, "|")
 }
 
-func keyOf(data map[string]interface{}, cols []string) (string, error) {
-	return compositeKey(data, cols)
-}
-
-func compositeKey(data map[string]interface{}, cols []string) (string, error) {
-	if len(cols) == 0 {
-		return "", fmt.Errorf("%w: empty key", ErrNoPrimaryKey)
-	}
-	parts := make([]string, len(cols))
+// compositeKeyAt 按列下标从行值快照拼键，避免每次都做 map[string] 查找。
+func compositeKeyAt(values []interface{}, schema *Schema, cols []string) string {
+	var b strings.Builder
 	for i, col := range cols {
-		parts[i] = encodeKeyValue(data[col])
+		if i > 0 {
+			b.WriteByte('|')
+		}
+		if idx, ok := schema.positions[col]; ok && idx < len(values) {
+			b.WriteString(encodeKeyValue(values[idx]))
+		} else {
+			b.WriteString(encodeKeyValue(nil))
+		}
 	}
-	return strings.Join(parts, "|"), nil
+	return b.String()
 }
 
 func encodeKeyValue(v interface{}) string {
@@ -680,21 +737,43 @@ func encodeKeyValue(v interface{}) string {
 		return "\x00nil"
 	case time.Time:
 		return strconv.FormatInt(n.UnixNano(), 10)
+	case *time.Time:
+		if n == nil {
+			return "\x00nil"
+		}
+		return strconv.FormatInt(n.UnixNano(), 10)
 	case []byte:
 		return string(n)
 	case string:
 		return n
+	case int:
+		return strconv.FormatInt(int64(n), 10)
+	case int8:
+		return strconv.FormatInt(int64(n), 10)
+	case int16:
+		return strconv.FormatInt(int64(n), 10)
+	case int32:
+		return strconv.FormatInt(int64(n), 10)
+	case int64:
+		return strconv.FormatInt(n, 10)
+	case uint:
+		return strconv.FormatUint(uint64(n), 10)
+	case uint8:
+		return strconv.FormatUint(uint64(n), 10)
+	case uint16:
+		return strconv.FormatUint(uint64(n), 10)
+	case uint32:
+		return strconv.FormatUint(uint64(n), 10)
+	case uint64:
+		return strconv.FormatUint(n, 10)
+	case float32:
+		return strconv.FormatFloat(float64(n), 'g', -1, 32)
+	case float64:
+		return strconv.FormatFloat(n, 'g', -1, 64)
+	case bool:
+		return strconv.FormatBool(n)
 	}
 	return fmt.Sprintf("%v", v)
-}
-
-func eqValueOf(conds []Condition, col string) (string, bool) {
-	for _, cond := range conds {
-		if cond.Field == col && cond.Op == OpEq {
-			return encodeKeyValue(cond.Value), true
-		}
-	}
-	return "", false
 }
 
 // parseDefault 解析列默认值。数据库侧的表达式默认值（如 CURRENT_TIMESTAMP）在内存层
@@ -802,23 +881,6 @@ func checkFields(schema *Schema, fields []string) error {
 	return nil
 }
 
-func parseConditions(schema *Schema, conds []Condition) ([]Condition, error) {
-	out := make([]Condition, 0, len(conds))
-	for _, cond := range conds {
-		if !schema.HasColumn(cond.Field) {
-			return nil, fmt.Errorf("%w: %s.%s", ErrColumnNotFound, schema.Name, cond.Field)
-		}
-		if cond.Op == "" {
-			cond.Op = OpEq
-		}
-		if !cond.Op.valid() {
-			return nil, fmt.Errorf("%w: %s %s", ErrInvalidCondition, cond.Op, cond.Field)
-		}
-		out = append(out, cond)
-	}
-	return out, nil
-}
-
 func project(data map[string]interface{}, fields []string) map[string]interface{} {
 	if len(fields) == 0 {
 		return copyRow(data)
@@ -838,17 +900,4 @@ func copyRow(data map[string]interface{}) map[string]interface{} {
 		out[k] = v
 	}
 	return out
-}
-
-func paginate(rows []map[string]interface{}, offset, limit int) []map[string]interface{} {
-	if offset > 0 {
-		if offset >= len(rows) {
-			return nil
-		}
-		rows = rows[offset:]
-	}
-	if limit > 0 && limit < len(rows) {
-		rows = rows[:limit]
-	}
-	return rows
 }
